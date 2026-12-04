@@ -21,7 +21,7 @@ final class NewsStore: ObservableObject {
     @Published var categories: [NewsCategory]
     @Published var checkingArticles: Set<String> = []
     @Published var topicError = ""
-    private let preferenceKey = "MorningTen.preferences.v2"
+    private let preferenceKey = "DailyNewsBugle.preferences.v1"
     private var ready = false
     private var timer: Timer?
     private var legacyNotificationIDs: [String] = []
@@ -52,14 +52,14 @@ final class NewsStore: ObservableObject {
                 NotificationCenter.default.post(name: .morningTenLanguageChanged, object: nil)
                 if preferences.morningEnabled { Task { await updateNotifications() } }
             }
-            if oldValue.days != preferences.days { Task { await refresh() } }
+            if oldValue.days != preferences.days || oldValue.maxTier != preferences.maxTier || oldValue.webSearch != preferences.webSearch { Task { await refresh() } }
             if oldValue.morningEnabled != preferences.morningEnabled || oldValue.hour != preferences.hour || oldValue.minute != preferences.minute || oldValue.timeZone != preferences.timeZone {
                 Task { await updateNotifications() }
             }
         }
     }
 
-    init(catalog: Catalog, storage: CacheStorage, defaults: UserDefaults = .standard) {
+    init(catalog: Catalog, storage: CacheStorage, defaults: UserDefaults = .standard, legacyDefaults: UserDefaults? = UserDefaults(suiteName: "com.morningten.personal")) {
         self.catalog = catalog
         self.storage = storage
         self.defaults = defaults
@@ -69,8 +69,10 @@ final class NewsStore: ObservableObject {
         categories = loadedTopics
         let client = NewsHTTP()
         http = client
-        verifier = LinkVerifier(http: client, authorities: catalog.sources, cacheURL: storage.directory.appendingPathComponent("link-health-v3.json"))
-        if let data = defaults.data(forKey: "MorningTen.preferences.v2"), let saved = try? JSONDecoder().decode(Preferences.self, from: data) {
+        verifier = LinkVerifier(http: client, cacheURL: storage.directory.appendingPathComponent("link-health-v4.json"))
+        // Carry settings over from Morning Ten (the earlier name of this app) on first launch.
+        let savedData = defaults.data(forKey: "DailyNewsBugle.preferences.v1") ?? defaults.data(forKey: "MorningTen.preferences.v2") ?? legacyDefaults?.data(forKey: "MorningTen.preferences.v2")
+        if let data = savedData, let saved = try? JSONDecoder().decode(Preferences.self, from: data) {
             preferences = saved
         } else {
             var initial = Preferences()
@@ -90,7 +92,7 @@ final class NewsStore: ObservableObject {
 
     func start() async {
         let pending = await UNUserNotificationCenter.current().pendingNotificationRequests()
-        legacyNotificationIDs = pending.filter { $0.identifier != "morning-ten.daily" }.map(\.identifier)
+        legacyNotificationIDs = pending.filter { $0.identifier != "daily-news-bugle.daily" }.map(\.identifier)
         if defaults.data(forKey: preferenceKey) == nil,
            let trigger = pending.compactMap({ $0.trigger as? UNCalendarNotificationTrigger }).first {
             ready = false
@@ -101,6 +103,9 @@ final class NewsStore: ObservableObject {
             ready = true
             if let data = try? JSONEncoder().encode(preferences) { defaults.set(data, forKey: preferenceKey) }
         }
+        if defaults.data(forKey: preferenceKey) == nil, let data = try? JSONEncoder().encode(preferences) { defaults.set(data, forKey: preferenceKey) }
+        // Settings carried over from Morning Ten need this app's own reminder.
+        if preferences.morningEnabled, !pending.contains(where: { $0.identifier == "daily-news-bugle.daily" }) { await updateNotifications() }
         timer = Timer.scheduledTimer(withTimeInterval: 60, repeats: true) { [weak self] _ in
             Task { @MainActor in
                 guard let self, !self.refreshing else { return }
@@ -119,8 +124,9 @@ final class NewsStore: ObservableObject {
 
     private var eligible: [Article] {
         let enabled = Set(preferences.enabledCategories)
+        let limit = preferences.maxTier
         return ArticleSelection.recent(articles, days: preferences.days).filter {
-            enabled.contains($0.category) && ResearchPolicy.permits($0) && $0.verifiedAt != nil
+            enabled.contains($0.category) && ResearchPolicy.permits($0) && $0.verifiedAt != nil && ($0.tier ?? 1) <= limit
         }
     }
 
@@ -147,16 +153,24 @@ final class NewsStore: ObservableObject {
         return topic.title
     }
 
+    /// The phrases a topic searches for: the user's keywords, or the preset's default queries.
+    func webTerms(for topic: NewsCategory) -> [String] {
+        if !topic.searchTerms.isEmpty { return Array(topic.searchTerms.prefix(8)) }
+        return Array((catalog.categories.first { $0.id == topic.id }?.queries ?? []).filter { !$0.isEmpty }.prefix(8))
+    }
+
     private func searchSources() -> [FeedSource] {
         var result: [FeedSource] = []
-        for topic in categories where preferences.enabledCategories.contains(topic.id) && !topic.searchTerms.isEmpty {
-            let terms = Array(topic.searchTerms.prefix(8))
-            if let base = catalog.sources.first(where: { $0.id == "federal-register" }) {
+        for topic in categories where preferences.enabledCategories.contains(topic.id) {
+            let terms = webTerms(for: topic)
+            guard !terms.isEmpty else { continue }
+            let searchesRegister = !topic.searchTerms.isEmpty || catalog.categories.first(where: { $0.id == topic.id })?.register == true
+            if searchesRegister, let base = catalog.sources.first(where: { $0.id == "federal-register" }) {
                 var components = URLComponents(string: "https://www.federalregister.gov/api/v1/documents.json")!
                 components.queryItems = [URLQueryItem(name: "per_page", value: "20"), URLQueryItem(name: "order", value: "newest"), URLQueryItem(name: "conditions[term]", value: terms.map { "\"" + $0 + "\"" }.joined(separator: " OR "))]
                 result.append(FeedSource(id: "search-register-" + topic.id, name: base.name, category: topic.id, official: true, urls: [components.url!.absoluteString], hosts: base.hosts))
             }
-            if let base = catalog.sources.first(where: { $0.id == "arxiv" }) {
+            if !topic.searchTerms.isEmpty, let base = catalog.sources.first(where: { $0.id == "arxiv" }) {
                 var components = URLComponents(string: "https://export.arxiv.org/api/query")!
                 components.queryItems = [URLQueryItem(name: "search_query", value: terms.map { "all:\"" + $0 + "\"" }.joined(separator: " OR ")), URLQueryItem(name: "sortBy", value: "submittedDate"), URLQueryItem(name: "sortOrder", value: "descending"), URLQueryItem(name: "max_results", value: "20")]
                 result.append(FeedSource(id: "search-arxiv-" + topic.id, name: base.name, category: topic.id, official: true, urls: [components.url!.absoluteString], hosts: base.hosts))
@@ -168,7 +182,7 @@ final class NewsStore: ObservableObject {
     func refresh(force: Bool = false) async {
         guard !refreshing, checkingArticles.isEmpty else { queuedRefresh = true; return }
         refreshing = true
-        phase = force ? "正在重新连接并验证原文…" : "正在更新一手来源…"
+        phase = force ? "正在重新连接并验证原文…" : "正在更新来源…"
         defer {
             refreshing = false
             phase = ""
@@ -180,33 +194,58 @@ final class NewsStore: ObservableObject {
             localMessage = "请先添加或开启一个关注主题。"
             return
         }
+        let maxTier = preferences.tierLimit
+        let overrides = SourceAuthority.overrides(preferences.sourceOverrides)
+        let enabledTopics = categories.filter { preferences.enabledCategories.contains($0.id) }
         let loader = FeedLoader(http: http)
-        let hasKeywordTopics = categories.contains { preferences.enabledCategories.contains($0.id) && !$0.searchTerms.isEmpty }
+        let hasKeywordTopics = enabledTopics.contains { !$0.searchTerms.isEmpty }
         let feeds = catalog.sources.filter { $0.official && (hasKeywordTopics || preferences.enabledCategories.contains($0.category)) } + searchSources()
-        let results = await limitedMap(feeds, limit: 6) { await loader.load($0, days: days) }.compactMap { $0 }
+        let termsByTopic = Dictionary(enabledTopics.map { ($0.id, webTerms(for: $0)) }, uniquingKeysWith: { first, _ in first })
+        let queries = preferences.webSearch ? enabledTopics.map { SearchQuery(topicID: $0.id, terms: termsByTopic[$0.id] ?? []) }.filter { !$0.terms.isEmpty } : []
+        let searcher = WebSearch(http: http)
+        if !queries.isEmpty { phase = "正在全网搜索并鉴定来源…" }
+        // Official feeds and the open-web search run side by side.
+        async let feedResults = limitedMap(feeds, limit: 6) { await loader.load($0, days: days) }
+        async let webResults = searcher.search(queries, days: days, overrides: overrides, maxTier: maxTier)
+        let results = (await feedResults).compactMap { $0 }
+        let web = await webResults
         phase = "正在读取原文并核对文章标题…"
         // Keep recent cached candidates for retries, but publish only this round's verified documents.
         var seen: Set<String> = []
-        let candidates = ArticleSelection.recent(results.flatMap(\.articles) + rawArticles, days: days)
-            .filter { ResearchPolicy.permits($0) && seen.insert($0.url).inserted }
-            .filter { article in categories.contains { preferences.enabledCategories.contains($0.id) && $0.matches(article) } }
+        let pool = ArticleSelection.recent(results.flatMap(\.articles) + web + rawArticles, days: days)
+            .filter { ResearchPolicy.permits($0) && ($0.tier ?? 1) <= maxTier.rawValue && seen.insert($0.url).inserted }
+            .filter { article in enabledTopics.contains { $0.matches(article) } }
+            .sorted { (($0.tier ?? 1), -$0.publishedAt.timeIntervalSince1970) < (($1.tier ?? 1), -$1.publishedAt.timeIntervalSince1970) }
+        // Most authoritative first, at most 25 candidates per topic, so one busy topic cannot crowd out the rest.
+        var perTopic: [String: Int] = [:]
+        let candidates = pool.filter { article in
+            let group = article.foundBy ?? article.category
+            perTopic[group, default: 0] += 1
+            return perTopic[group, default: 0] <= 25
+        }
         let checker = verifier
-        let verified = await limitedMap(candidates, limit: 8) { article in await checker.checked(article, force: force) }.compactMap { $0 }
+        let verified = await limitedMap(candidates, limit: 8) { article in
+            await checker.checked(article, terms: article.foundBy.flatMap { termsByTopic[$0] } ?? [], overrides: overrides, force: force)
+        }.compactMap { $0 }
+        // The page's own date and host can change the result, so check the window and range again.
         var canonicalLinks: Set<String> = []
-        let checked = verified.sorted { $0.publishedAt > $1.publishedAt }.filter { canonicalLinks.insert($0.url).inserted }
+        var headlines: Set<String> = []
+        let checked = ArticleSelection.recent(verified, days: days)
+            .filter { ($0.tier ?? 1) <= maxTier.rawValue }
+            .sorted { (($0.tier ?? 1), -$0.publishedAt.timeIntervalSince1970) < (($1.tier ?? 1), -$1.publishedAt.timeIntervalSince1970) }
+            .filter { canonicalLinks.insert($0.url).inserted && headlines.insert(ArticleSelection.headlineKey($0.title)).inserted }
+            .sorted { $0.publishedAt > $1.publishedAt }
         rawArticles = checked
         articles = categories.flatMap { topic in
             checked.filter { topic.matches($0) }.map { article in var copy = article; copy.category = topic.id; return copy }
         }.sorted { $0.publishedAt > $1.publishedAt }
-        var statuses = results.map(\.status)
-        for index in statuses.indices {
-            statuses[index].count = Set(checked.filter { $0.source == statuses[index].name }.map(\.url)).count
-        }
-        var sourceNames: Set<String> = []
-        sources = statuses.filter { $0.count > 0 && sourceNames.insert($0.name).inserted }
-            .sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
+        let now = Date()
+        sources = Dictionary(grouping: checked, by: \.source).map { name, items in
+            SourceStatus(name: name, category: items[0].category, count: Set(items.map(\.url)).count, url: items[0].url, official: items[0].official, checkedAt: now,
+                         tier: items.map { $0.tier ?? 1 }.min())
+        }.sorted { (($0.tier ?? 1), $0.name.lowercased()) < (($1.tier ?? 1), $1.name.lowercased()) }
         updatedAt = Date()
-        offline = results.isEmpty
+        offline = results.isEmpty && web.isEmpty
         failedTranslations = []
         translationRevision += 1
         saveCurrent()
@@ -226,7 +265,8 @@ final class NewsStore: ObservableObject {
             checkingArticles.remove(article.url)
             if checkingArticles.isEmpty, queuedRefresh { queuedRefresh = false; Task { await refresh(force: true) } }
         }
-        let checked = await verifier.checked(article, force: true)
+        let terms = article.foundBy.flatMap { id in categories.first { $0.id == id } }.map { webTerms(for: $0) } ?? []
+        let checked = await verifier.checked(article, terms: terms, overrides: SourceAuthority.overrides(preferences.sourceOverrides), force: true)
         if let checked {
             for index in articles.indices where articles[index].url == article.url {
                 let category = articles[index].category
@@ -368,11 +408,11 @@ final class NewsStore: ObservableObject {
     private func localizedStatus(_ value: String) -> String {
         guard language == .english else { return value }
         return [
-            "正在重新连接并验证原文…": "Reconnecting to original sources…", "正在更新一手来源…": "Updating primary sources…", "正在读取原文并核对文章标题…": "Reading originals and checking headlines…",
+            "正在重新连接并验证原文…": "Reconnecting to original sources…", "正在更新来源…": "Updating sources…", "正在全网搜索并鉴定来源…": "Searching the web and rating sources…", "正在读取原文并核对文章标题…": "Reading originals and checking headlines…",
             "来源重新验证完成，已移除无法读取或无法核对的新闻。": "Sources checked. Unavailable articles have been removed.", "当前新闻可以阅读，缓存暂未保存。": "News is available, but the cache could not be saved.",
             "原文可以访问，已重新验证。": "Original source verified.", "这条新闻的原文无法读取或核对，已从列表移除。": "The original could not be verified. This article was removed.", "请先添加或开启一个关注主题。": "Add or enable a topic to get started.",
             "请填写主题名称（最多 80 字）及有效关键词。": "Enter a topic name (up to 80 characters) and valid keywords.", "已有同名主题，请换一个名称。": "A topic with this name already exists.", "新增主题至少需要一个检索关键词。": "Add at least one search keyword.", "主题未能保存，请重试。": "The topic could not be saved. Try again.", "主题未能删除，请重试。": "The topic could not be deleted. Try again.",
-            "请在系统设置中允许晨间十条发送通知。": "Allow Morning Ten notifications in System Settings.", "晨间通知已更新。": "Your morning reminder has been updated.", "通知设置暂未保存，请稍后再试。": "Reminder settings could not be saved. Try again.", "请先允许通知。": "Allow notifications first.", "测试通知暂未发送。": "The test notification could not be sent.", "请在系统设置的登录项中确认。": "Confirm Morning Ten in System Settings > Login Items.", "可在系统设置的登录项中管理晨间十条。": "Manage Morning Ten in System Settings > Login Items."
+            "请在系统设置中允许 Daily News Bugle 发送通知。": "Allow Daily News Bugle notifications in System Settings.", "晨间通知已更新。": "Your morning reminder has been updated.", "通知设置暂未保存，请稍后再试。": "Reminder settings could not be saved. Try again.", "请先允许通知。": "Allow notifications first.", "测试通知暂未发送。": "The test notification could not be sent.", "请在系统设置的登录项中确认。": "Confirm Daily News Bugle in System Settings > Login Items.", "可在系统设置的登录项中管理 Daily News Bugle。": "Manage Daily News Bugle in System Settings > Login Items."
         ][value] ?? value
     }
 
@@ -381,23 +421,23 @@ final class NewsStore: ObservableObject {
         if preferences.morningEnabled {
             do {
                 let allowed = try await center.requestAuthorization(options: [.alert, .sound])
-                guard allowed else { localMessage = "请在系统设置中允许晨间十条发送通知。"; return }
+                guard allowed else { localMessage = "请在系统设置中允许 Daily News Bugle 发送通知。"; return }
                 var components = DateComponents()
                 components.hour = preferences.hour
                 components.minute = preferences.minute
                 components.timeZone = TimeZone(identifier: preferences.timeZone) ?? .current
                 let content = UNMutableNotificationContent()
-                content.title = text("晨间十条", "Morning Ten")
+                content.title = text("Daily News Bugle", "Daily News Bugle")
                 content.body = text("看看今天值得关注的世界。", "Your daily perspective is ready.")
                 content.sound = .default
-                center.removePendingNotificationRequests(withIdentifiers: legacyNotificationIDs + ["morning-ten.daily"])
-                let request = UNNotificationRequest(identifier: "morning-ten.daily", content: content, trigger: UNCalendarNotificationTrigger(dateMatching: components, repeats: true))
+                center.removePendingNotificationRequests(withIdentifiers: legacyNotificationIDs + ["daily-news-bugle.daily"])
+                let request = UNNotificationRequest(identifier: "daily-news-bugle.daily", content: content, trigger: UNCalendarNotificationTrigger(dateMatching: components, repeats: true))
                 try await center.add(request)
                 legacyNotificationIDs = []
                 localMessage = "晨间通知已更新。"
             } catch { localMessage = "通知设置暂未保存，请稍后再试。" }
         } else {
-            center.removePendingNotificationRequests(withIdentifiers: legacyNotificationIDs + ["morning-ten.daily"])
+            center.removePendingNotificationRequests(withIdentifiers: legacyNotificationIDs + ["daily-news-bugle.daily"])
             legacyNotificationIDs = []
         }
     }
@@ -407,10 +447,10 @@ final class NewsStore: ObservableObject {
         do {
             guard try await center.requestAuthorization(options: [.alert, .sound]) else { localMessage = "请先允许通知。"; return }
             let content = UNMutableNotificationContent()
-            content.title = text("晨间十条 · 测试通知", "Morning Ten · Test reminder")
+            content.title = text("Daily News Bugle · 测试通知", "Daily News Bugle · Test reminder")
             content.body = text("通知已准备好。", "Your reminders are ready.")
             content.sound = .default
-            try await center.add(UNNotificationRequest(identifier: "morning-ten.test", content: content, trigger: UNTimeIntervalNotificationTrigger(timeInterval: 2, repeats: false)))
+            try await center.add(UNNotificationRequest(identifier: "daily-news-bugle.test", content: content, trigger: UNTimeIntervalNotificationTrigger(timeInterval: 2, repeats: false)))
         } catch { localMessage = "测试通知暂未发送。" }
     }
 
@@ -420,6 +460,6 @@ final class NewsStore: ObservableObject {
             else { try SMAppService.mainApp.unregister() }
             loginEnabled = SMAppService.mainApp.status == .enabled
             if enabled, !loginEnabled { localMessage = "请在系统设置的登录项中确认。" }
-        } catch { localMessage = "可在系统设置的登录项中管理晨间十条。" }
+        } catch { localMessage = "可在系统设置的登录项中管理 Daily News Bugle。" }
     }
 }

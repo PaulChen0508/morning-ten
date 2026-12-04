@@ -1,29 +1,44 @@
 import Foundation
 import PDFKit
 
+struct PageEvidence: Sendable {
+    let headline: String
+    let publishedAt: Date?
+    let description: String?
+    let body: String
+}
+
 enum DocumentEvidence {
     static func headline(_ data: Data, mime: String, expected: String) -> String? {
+        inspect(data, mime: mime, expected: expected)?.headline
+    }
+
+    /// Reads the page, rejects error and challenge pages, and confirms the page carries the expected headline.
+    static func inspect(_ data: Data, mime: String, expected: String, now: Date = Date()) -> PageEvidence? {
         let title: String
         let body: String
+        var html: String?
         if mime.contains("pdf"), data.starts(with: Data("%PDF-".utf8)), let pdf = PDFDocument(data: data) {
             body = (0..<min(pdf.pageCount, 3)).compactMap { pdf.page(at: $0)?.string }.joined(separator: " ")
             title = String(body.prefix(900))
         } else {
-            guard mime.contains("html"), let html = String(data: data, encoding: .utf8) ?? String(data: data, encoding: .isoLatin1),
-                  html.lowercased().contains("<html") || html.lowercased().contains("<article") else { return nil }
+            guard mime.contains("html"), let page = String(data: data, encoding: .utf8) ?? String(data: data, encoding: .isoLatin1),
+                  page.lowercased().contains("<html") || page.lowercased().contains("<article") else { return nil }
+            html = page
             func element(_ tag: String) -> String? {
-                guard let range = html.range(of: "(?is)<" + tag + "\\b[^>]*>(.*?)</" + tag + ">", options: .regularExpression) else { return nil }
-                return NewsText.clean(String(html[range]))
+                guard let range = page.range(of: "(?is)<" + tag + "\\b[^>]*>(.*?)</" + tag + ">", options: .regularExpression) else { return nil }
+                return NewsText.clean(String(page[range]))
             }
             let pageTitle = element("title") ?? ""
             let heading = element("h1") ?? pageTitle
             let errorText = (pageTitle + " " + heading).lowercased()
             guard !["access denied", "just a moment", "page not found", "404 not found", "verify you are human", "attention required", "sign in", "log in", "service unavailable", "robot check", "页面不存在", "访问受限"].contains(where: errorText.contains) else { return nil }
             let headingRegex = try? NSRegularExpression(pattern: "(?is)<h1\\b[^>]*>(.*?)</h1>")
-            let whole = html as NSString
-            let headings = headingRegex?.matches(in: html, range: NSRange(location: 0, length: whole.length)).map { NewsText.clean(whole.substring(with: $0.range)) } ?? []
-            title = ([pageTitle] + headings).joined(separator: " · ")
-            let stripped = html.replacingOccurrences(of: "(?is)<(script|style|nav|footer|header)\\b[^>]*>.*?</\\1>", with: " ", options: .regularExpression)
+            let whole = page as NSString
+            let headings = headingRegex?.matches(in: page, range: NSRange(location: 0, length: whole.length)).map { NewsText.clean(whole.substring(with: $0.range)) } ?? []
+            let socialTitle = meta(page, keys: ["og:title", "twitter:title"]) ?? ""
+            title = ([pageTitle, socialTitle] + headings).filter { !$0.isEmpty }.joined(separator: " · ")
+            let stripped = page.replacingOccurrences(of: "(?is)<(script|style|nav|footer|header)\\b[^>]*>.*?</\\1>", with: " ", options: .regularExpression)
             body = NewsText.clean(stripped)
         }
         guard body.count >= 150, !title.isEmpty else { return nil }
@@ -31,16 +46,64 @@ enum DocumentEvidence {
         let words = Set(expected.lowercased().components(separatedBy: CharacterSet.alphanumerics.inverted).filter { $0.count > 2 && !stop.contains($0) })
         guard !words.isEmpty else { return nil }
         let normalizedTitle = title.folding(options: [.caseInsensitive, .diacriticInsensitive], locale: .current)
-        func containsWord(_ text: String, _ word: String) -> Bool {
-            if NewsText.containsChinese(word) { return text.localizedCaseInsensitiveContains(word) }
-            let pattern = "(?i)(?<![\\p{L}\\p{N}])" + NSRegularExpression.escapedPattern(for: word) + "(?![\\p{L}\\p{N}])"
-            return text.range(of: pattern, options: .regularExpression) != nil
-        }
-        let matches = words.filter { containsWord(normalizedTitle, $0) }.count
+        let matches = words.filter { KeywordMatch.word(normalizedTitle, $0) }.count
         guard matches >= min(2, words.count), Double(matches) / Double(words.count) >= 0.45 else { return nil }
-        let bodyMatches = words.filter { containsWord(body, $0) }.count
+        let bodyMatches = words.filter { KeywordMatch.word(body, $0) }.count
         guard bodyMatches >= min(2, words.count) else { return nil }
-        return String(title.prefix(400))
+        let date = html.flatMap { publishedDate($0, now: now) }
+        let description = html.flatMap { meta($0, keys: ["description", "og:description", "twitter:description"]) }
+        return PageEvidence(headline: String(title.prefix(400)), publishedAt: date, description: description.map { String($0.prefix(600)) }, body: body)
+    }
+
+    /// The publication date a page declares in its metadata, structured data or <time> element.
+    static func publishedDate(_ html: String, now: Date = Date()) -> Date? {
+        var candidates: [String] = []
+        if let value = meta(html, keys: ["article:published_time", "og:article:published_time", "datePublished", "pubdate", "publishdate", "publish-date", "parsely-pub-date",
+                                         "sailthru.date", "dc.date.issued", "DC.date.issued", "dc.date", "DC.date", "citation_publication_date", "citation_date", "date"]) {
+            candidates.append(value)
+        }
+        if let value = WebSearch.firstMatch(html, "(?is)\"datePublished\"\\s*:\\s*\"([^\"]+)\"")?.last { candidates.append(value) }
+        if let value = WebSearch.firstMatch(html, "(?is)<time\\b[^>]*\\bdatetime\\s*=\\s*[\"']([^\"']+)[\"']")?.last { candidates.append(value) }
+        for text in candidates {
+            if let date = parseDate(text), date <= now.addingTimeInterval(86400), date > Date(timeIntervalSince1970: 946_684_800) { return date }
+        }
+        return nil
+    }
+
+    static func parseDate(_ value: String) -> Date? {
+        let text = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        let iso = ISO8601DateFormatter()
+        iso.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        if let date = iso.date(from: text) { return date }
+        iso.formatOptions = [.withInternetDateTime]
+        if let date = iso.date(from: text) { return date }
+        for format in ["yyyy-MM-dd'T'HH:mm:ssZ", "yyyy-MM-dd'T'HH:mm:ss.SSSZ", "yyyy-MM-dd'T'HH:mm:ss", "yyyy-MM-dd'T'HH:mmZ", "yyyy-MM-dd HH:mm:ss", "yyyy-MM-dd",
+                       "yyyy/MM/dd", "EEE, dd MMM yyyy HH:mm:ss Z", "EEE, dd MMM yyyy HH:mm:ss zzz", "MMMM d, yyyy", "MMM d, yyyy"] {
+            let formatter = DateFormatter()
+            formatter.locale = Locale(identifier: "en_US_POSIX")
+            formatter.timeZone = TimeZone(secondsFromGMT: 0)
+            formatter.dateFormat = format
+            if let date = formatter.date(from: text) { return date }
+        }
+        return nil
+    }
+
+    /// The content of the first <meta> tag whose name, property or itemprop equals one of the keys.
+    static func meta(_ html: String, keys: [String]) -> String? {
+        for key in keys {
+            let name = NSRegularExpression.escapedPattern(for: key)
+            let patterns = [
+                "(?is)<meta\\b[^>]*\\b(?:property|name|itemprop)\\s*=\\s*[\"']" + name + "[\"'][^>]*\\bcontent\\s*=\\s*([\"'])(.*?)\\1",
+                "(?is)<meta\\b[^>]*\\bcontent\\s*=\\s*([\"'])(.*?)\\1[^>]*\\b(?:property|name|itemprop)\\s*=\\s*[\"']" + name + "[\"']"
+            ]
+            for pattern in patterns {
+                if let groups = WebSearch.firstMatch(html, pattern), groups.count >= 3 {
+                    let value = NewsText.clean(groups[2])
+                    if !value.isEmpty { return value }
+                }
+            }
+        }
+        return nil
     }
 }
 
@@ -48,36 +111,57 @@ actor LinkVerifier {
     struct Entry: Codable { let checkedAt: Date; let article: Article? }
     private var entries: [String: Entry] = [:]
     private let http: NewsHTTP
-    private let authorities: [FeedSource]
     private let cacheURL: URL?
 
-    init(http: NewsHTTP, authorities: [FeedSource], cacheURL: URL? = nil) {
+    init(http: NewsHTTP, cacheURL: URL? = nil) {
         self.http = http
-        self.authorities = authorities
         self.cacheURL = cacheURL
         if let cacheURL, let data = try? Data(contentsOf: cacheURL), let saved = try? JSONDecoder().decode([String: Entry].self, from: data) { entries = saved }
     }
 
-    func checked(_ article: Article, force: Bool = false) async -> Article? {
-        guard ResearchPolicy.permits(article), let url = SafeURL.article(article.url),
-              let authority = authorities.first(where: { $0.name == article.source && $0.owns(url) }) else { return nil }
-        let key = article.url + "|" + article.title
+    /// Opens the article itself. It must stay on the publisher's own site, carry the headline, mention the
+    /// topic's search terms (for web results) and, when the search gave no date, declare one on the page.
+    func checked(_ article: Article, terms: [String] = [], overrides: [String: SourceTier] = [:], force: Bool = false) async -> Article? {
+        guard ResearchPolicy.permits(article), let url = SafeURL.article(article.url), let host = url.host else { return nil }
+        let key = article.url + "|" + article.title + "|" + terms.joined(separator: ",")
         if !force, let entry = entries[key], Date().timeIntervalSince(entry.checkedAt) < (entry.article == nil ? 60 : 300) {
             guard var cached = entry.article else { return nil }
             cached.category = article.category
             return cached
         }
         var verified: Article?
-        if let document = await http.document(url), authority.owns(document.url), ResearchPolicy.isSpecific(document.url),
-           let headline = DocumentEvidence.headline(document.data, mime: document.mime, expected: article.title) {
-            var value = article
-            value.url = document.url.absoluteString
-            value.verifiedAt = Date()
-            value.evidenceTitle = headline
-            verified = value
+        if let document = await http.document(url), let finalHost = document.url.host,
+           SourceAuthority.domain(of: finalHost) == SourceAuthority.domain(of: host), ResearchPolicy.isSpecific(document.url),
+           let evidence = DocumentEvidence.inspect(document.data, mime: document.mime, expected: article.title) {
+            verified = Self.accept(article, evidence: evidence, finalURL: document.url, terms: terms, overrides: overrides)
         }
         entries[key] = Entry(checkedAt: Date(), article: verified)
         return verified
+    }
+
+    static func accept(_ article: Article, evidence: PageEvidence, finalURL: URL, terms: [String], overrides: [String: SourceTier]) -> Article? {
+        if !terms.isEmpty, !KeywordMatch.any(terms, in: evidence.headline + " " + evidence.body) { return nil }
+        var value = article
+        if article.dateFromPage == true {
+            guard let date = evidence.publishedAt else { return nil }
+            value.publishedAt = date
+            value.dateFromPage = nil
+        } else if article.foundBy != nil, let date = evidence.publishedAt {
+            // A web index records when it saw the story; the page's own date is more accurate.
+            value.publishedAt = date
+        }
+        if value.summary.isEmpty, let description = evidence.description { value.summary = description }
+        if article.foundBy != nil, article.tier != SourceTier.primary.rawValue || article.official == false, let host = finalURL.host {
+            // Re-classify by the host the article is actually served from.
+            let verdict = SourceAuthority.verdict(for: host, overrides: overrides)
+            value.tier = verdict.tier.rawValue
+            value.source = verdict.publisher
+            value.official = verdict.tier == .primary
+        }
+        value.url = finalURL.absoluteString
+        value.verifiedAt = Date()
+        value.evidenceTitle = evidence.headline
+        return value
     }
 
     func save() {

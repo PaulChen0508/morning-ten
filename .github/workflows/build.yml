@@ -1,4 +1,4 @@
-name: Build Morning Ten
+name: Build Daily News Bugle
 on:
   push:
     branches: [main, improve/news-sources]
@@ -9,16 +9,16 @@ permissions:
 jobs:
   macos:
     runs-on: macos-15
-    timeout-minutes: 15
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@v6
       - name: Build, test and sign app
         run: bash build.sh
       - uses: actions/upload-artifact@v4
         with:
-          name: MorningTen-1.4.0-macOS
+          name: DailyNewsBugle-2.0.0-macOS
           path: |
-            dist/晨间十条.app.zip
+            dist/Daily News Bugle.app.zip
             dist/SHA256SUMS
           if-no-files-found: error
           retention-days: 30

@@ -53,9 +53,11 @@ struct SelfTests {
         try expect(!source.owns(URL(string: "https://example.com.evil.test/story")!), "Publisher ownership uses host boundaries")
         try expect(source.owns(URL(string: "https://news.example.com/story")!), "Publisher-owned subdomains are accepted")
         var secondary = story; secondary.official = false
-        try expect(!ResearchPolicy.permits(secondary), "Do not quietly substitute secondary sources")
-        secondary = story; secondary.url = "https://en.wikipedia.org/wiki/Moon"
-        try expect(!ResearchPolicy.permits(secondary), "Research prohibited sources cannot be shown")
+        try expect(ResearchPolicy.permits(secondary), "Source quality is decided by tiers, not by hiding every non-official page")
+        secondary = story; secondary.url = "https://news.google.com/articles/abc"
+        try expect(!ResearchPolicy.permits(secondary), "Search and aggregator redirect pages are never the article")
+        secondary = story; secondary.url = "https://www.bing.com/news/apiclick.aspx?url=x"
+        try expect(!ResearchPolicy.permits(secondary), "Search engine pages are never the article")
         try expect(SafeURL.article("https://127.0.0.1/private") == nil && SafeURL.article("https://example.com/a?api_key=secret") == nil, "Reject private and credential-bearing source URLs")
 
         let terms = NewsCategory.terms("SpaceX, commercial space；商业航天\nSPACEX")
@@ -99,7 +101,7 @@ struct SelfTests {
         try expect(key != TranslationText.cacheKey(url: story.url, field: "title", text: "Old title", target: "zh-Hans", glossary: "title"), "Changing protected terms invalidates affected translation cache entries")
         try expect(TranslationText.language(of: "The company announced a new research program today.") == "en" && TranslationText.language(of: "今天发布了一项新的科学研究，介绍了最新的实验结果。") == "zh-Hans", "Detect English and Chinese article text for two-way translation")
 
-        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("MorningTen-tests-" + UUID().uuidString)
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("DailyNewsBugle-tests-" + UUID().uuidString)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: directory) }
         let topics = TopicStorage(url: directory.appendingPathComponent("topics.json"))
@@ -131,7 +133,7 @@ struct SelfTests {
             "/feed": [.init(status: 200, data: rss, mime: "application/rss+xml")],
             "/missing": [.init(status: 404, data: Data())]
         ]
-        let checker = LinkVerifier(http: http, authorities: [source])
+        let checker = LinkVerifier(http: http)
         let first = await checker.checked(story)
         let cached = await checker.checked(story)
         try expect(first?.verifiedAt != nil && cached != nil && FakeNewsProtocol.requests["/story"] == 1, "Cache only successful document checks")
@@ -158,6 +160,73 @@ struct SelfTests {
         let catalog = try Catalog.load(from: URL(fileURLWithPath: CommandLine.arguments[1]))
         try expect(catalog.categories.count == 21 && catalog.sources.allSatisfy(\.official), "Keep preset topics and enforce the first-party source catalog")
         try expect(!catalog.sources.contains { $0.name.contains("BBC") || $0.name.contains("Guardian") }, "Do not label media summaries as original evidence")
-        print("PASS: \(count) checks — topic persistence, keyword matching, original documents, forced retries, dead links and cache compatibility")
+        try expect(catalog.categories.first { $0.id == "visa" }?.queries?.contains("CPT curricular practical training") == true && catalog.categories.first { $0.id == "visa" }?.register == true, "The visa topic searches the web for CPT and OPT")
+
+        // Source tiers
+        try expect(SourceAuthority.verdict(for: "www.uscis.gov").tier == .primary && SourceAuthority.verdict(for: "studyinthestates.dhs.gov").tier == .primary, "Government sites are tier 1")
+        try expect(SourceAuthority.verdict(for: "isso.virginia.edu").tier == .primary && SourceAuthority.verdict(for: "openai.com").tier == .primary, "Universities and company newsrooms are tier 1")
+        try expect(SourceAuthority.verdict(for: "www.reuters.com").tier == .authoritative && SourceAuthority.verdict(for: "www.bbc.co.uk").publisher == "BBC", "Wire services and major outlets are tier 2")
+        try expect(SourceAuthority.verdict(for: "www.visaverge.com").tier == .general && SourceAuthority.verdict(for: "www.msn.com").tier == .general, "Smaller trade sites and syndicators are tier 3")
+        try expect(SourceAuthority.verdict(for: "unknown-blog.example").tier == .other && SourceAuthority.verdict(for: "en.wikipedia.org").tier == .other && SourceAuthority.verdict(for: "www.reddit.com").tier == .other, "Unknown sites, wikis and forums are tier 4")
+        try expect(SourceAuthority.verdict(for: "reuters.com.evil.example").tier == .other && SourceAuthority.verdict(for: "notreuters.com").tier == .other, "Tier rules respect host boundaries")
+        let custom = SourceAuthority.overrides("https://www.thepienews.com/news = 2\nbad line\nexample.org: 9\n# comment\nReddit.com, 3")
+        try expect(custom == ["thepienews.com": .authoritative, "reddit.com": .general], "Parse custom tier overrides")
+        try expect(SourceAuthority.verdict(for: "thepienews.com", overrides: custom).tier == .authoritative && SourceAuthority.verdict(for: "old.reddit.com", overrides: custom).tier == .general, "User overrides beat built-in rules")
+        try expect(SourceAuthority.domain(of: "news.bbc.co.uk") == "bbc.co.uk" && SourceAuthority.domain(of: "www.uscis.gov") == "uscis.gov", "Registrable domains handle country suffixes")
+        try expect(KeywordMatch.contains("Curricular Practical Training (CPT) for students", "CPT") && !KeywordMatch.contains("The script runs", "CPT") && KeywordMatch.contains("training that is practical", "practical training"), "Topic terms match whole words or all words of a phrase")
+
+        // Web search parsing
+        let fixtureNow = ISO8601DateFormatter().date(from: "2026-11-20T18:00:00Z")!
+        let bingRSS = Data("<rss><channel><item><title>DHS updates CPT guidance for F-1 students</title><link>http://www.bing.com/news/apiclick.aspx?ref=FexRss&amp;aid=&amp;url=https%3a%2f%2fwww.reuters.com%2fworld%2fus%2fcpt-guidance-2026-11-20%2f&amp;c=1</link><description>Students on F-1 visas get new CPT guidance.</description><pubDate>Fri, 20 Nov 2026 15:04:00 GMT</pubDate></item></channel></rss>".utf8)
+        let bingItems = WebSearch.parseBing(bingRSS, topicID: "visa")
+        try expect(bingItems.count == 1 && bingItems[0].url == "https://www.reuters.com/world/us/cpt-guidance-2026-11-20/" && bingItems[0].foundBy == "visa", "Unwrap Bing News redirect links and read GMT dates")
+        let ddgHTML = "<div class=\"result results_links web-result\"><div class=\"links_main links_deep result__body\"><h2 class=\"result__title\"><a rel=\"nofollow\" class=\"result__a\" href=\"//duckduckgo.com/l/?uddg=https%3A%2F%2Fwww.ice.gov%2Fsevis%2Fpractical-training&amp;rut=abc\">Practical Training | ICE</a></h2><a class=\"result__snippet\" href=\"x\">Curricular practical training (<b>CPT</b>) for F-1 students.</a></div></div><div class=\"result--ad\"><div class=\"result__body\"><a class=\"result__a\" href=\"https://duckduckgo.com/y.js?ad_domain=x\">Ad</a></div></div>"
+        let ddgItems = WebSearch.parseDuckDuckGo(ddgHTML, topicID: "visa", now: fixtureNow)
+        try expect(ddgItems.count == 1 && ddgItems[0].url == "https://www.ice.gov/sevis/practical-training" && ddgItems[0].dateFromPage == true && ddgItems[0].summary.contains("CPT"), "Unwrap DuckDuckGo results, skip ads and require a page date")
+        let gdeltJSON = Data("{\"articles\":[{\"url\":\"https://www.insidehighered.com/news/global/2026/11/19/cpt-rule\",\"title\":\"Colleges weigh CPT changes\",\"seendate\":\"20261119T120000Z\",\"domain\":\"insidehighered.com\"},{\"url\":\"https://example.com/no-title\",\"title\":\"\"}]}".utf8)
+        let gdeltItems = WebSearch.parseGDELT(gdeltJSON, topicID: "visa")
+        try expect(gdeltItems.count == 1 && gdeltItems[0].foundBy == "visa", "Read GDELT results with their dates")
+        let blogItem = Article(title: "My take on CPT", url: "https://someone.blogspot.com/2026/11/cpt.html", official: false, category: "visa", source: "", summary: "", publishedAt: fixtureNow, foundBy: "visa")
+        let oldItem = Article(title: "Old CPT story", url: "https://www.reuters.com/old", official: false, category: "visa", source: "", summary: "", publishedAt: fixtureNow.addingTimeInterval(-40 * 86400), foundBy: "visa")
+        let pool = bingItems + ddgItems + gdeltItems + [blogItem, oldItem]
+        let classified = WebSearch.classify(pool, overrides: [:], maxTier: .authoritative, days: 7, now: fixtureNow)
+        try expect(classified.count == 3 && classified.first { $0.url.contains("ice.gov") }?.tier == 1 && classified.first { $0.url.contains("reuters") }?.source == "Reuters" && classified.first { $0.url.contains("insidehighered") }?.tier == 2, "Classify web results and keep only the chosen tiers and dates")
+        try expect(WebSearch.classify(pool, overrides: [:], maxTier: .primary, days: 7, now: fixtureNow).count == 1, "Tier 1 only keeps primary sources")
+        try expect(WebSearch.classify(pool, overrides: [:], maxTier: .other, days: 7, now: fixtureNow).count == 4, "All tiers include blogs but still respect the date range")
+
+        // Page dates and descriptions
+        let datedPage = "<html><head><meta property=\"article:published_time\" content=\"2026-11-18T09:30:00Z\"><meta name=\"description\" content=\"ICE explains the student's CPT rules.\"></head></html>"
+        try expect(DocumentEvidence.publishedDate(datedPage, now: fixtureNow) == ISO8601DateFormatter().date(from: "2026-11-18T09:30:00Z"), "Read the publication date a page declares")
+        try expect(DocumentEvidence.publishedDate("<script type=\"application/ld+json\">{\"datePublished\":\"2026-11-17\"}</script>", now: fixtureNow) != nil, "Read structured-data dates")
+        try expect(DocumentEvidence.publishedDate("<time datetime=\"2030-01-01\">future</time>", now: fixtureNow) == nil, "Ignore dates in the future")
+        try expect(DocumentEvidence.meta(datedPage, keys: ["description"]) == "ICE explains the student's CPT rules.", "Read page descriptions that contain apostrophes")
+
+        // Verifying web results
+        let pageDate = now.addingTimeInterval(-3600)
+        let cptBody = String(repeating: "The office explains curricular practical training (CPT) for F-1 students and the practical training steps. ", count: 4)
+        let cptHTML = Data(("<html><head><title>Practical training update for F-1 students</title><meta property=\"article:published_time\" content=\"" + ISO8601DateFormatter().string(from: pageDate) + "\"><meta name=\"description\" content=\"How CPT works.\"></head><body><h1>Practical training update for F-1 students</h1><p>" + cptBody + "</p></body></html>").utf8)
+        let undatedHTML = Data(("<html><head><title>Practical training update for F-1 students</title></head><body><h1>Practical training update for F-1 students</h1><p>" + cptBody + "</p></body></html>").utf8)
+        FakeNewsProtocol.replies["/cpt-update"] = [.init(status: 200, data: cptHTML)]
+        FakeNewsProtocol.replies["/undated"] = [.init(status: 200, data: undatedHTML)]
+        var webStory = Article(title: "Practical training update for F-1 students", url: "https://example.com/cpt-update", official: false, category: "visa", source: "example.com", summary: "", publishedAt: now, tier: 4, foundBy: "visa", dateFromPage: true)
+        let webChecked = await checker.checked(webStory, terms: ["CPT"], force: true)
+        try expect(webChecked?.verifiedAt != nil && webChecked?.dateFromPage == nil && abs((webChecked?.publishedAt.timeIntervalSince1970 ?? 0) - pageDate.timeIntervalSince1970) < 2 && webChecked?.summary == "How CPT works.", "Web results take their date and summary from the page")
+        try expect(webChecked?.tier == 4 && webChecked?.source == "example.com", "Verified web results keep the tier of the site that serves them")
+        let wrongTopic = await checker.checked(webStory, terms: ["H-1B lottery"], force: true)
+        try expect(wrongTopic == nil, "A page that never mentions the topic is rejected")
+        webStory.url = "https://example.com/undated"
+        let undated = await checker.checked(webStory, terms: ["CPT"], force: true)
+        try expect(undated == nil, "A result with no date anywhere is rejected")
+
+        // Topic matching and daily selection
+        let visaTopic = NewsCategory(id: "visa", title: "留学与签证", icon: "airplane")
+        try expect(visaTopic.matches(bingItems[0]) && !defaults.matches(bingItems[0]), "A web result belongs only to the topic whose search found it")
+        let primaryStory = Article(title: "Rule published", url: "https://www.federalregister.gov/d/1", official: true, category: "visa", source: "Federal Register", summary: "", publishedAt: fixtureNow.addingTimeInterval(-3600), tier: 1)
+        let generalStory = Article(title: "Blog recap", url: "https://example.com/recap", official: false, category: "ai", source: "example.com", summary: "", publishedAt: fixtureNow.addingTimeInterval(-60), tier: 3)
+        try expect(ArticleSelection.daily([generalStory, primaryStory]).first == primaryStory, "Within one day, more authoritative stories come first")
+        try expect(ArticleSelection.headlineKey("Colleges weigh CPT changes") == ArticleSelection.headlineKey("Colleges Weigh CPT Changes!"), "Syndicated copies share one headline key")
+        let tierPreferences = try JSONDecoder().decode(Preferences.self, from: Data("{\"maxTier\":9,\"webSearch\":false,\"sourceOverrides\":\"a.com = 1\"}".utf8))
+        try expect(tierPreferences.maxTier == 4 && !tierPreferences.webSearch && tierPreferences.sourceOverrides == "a.com = 1" && Preferences().maxTier == 2, "Save the source range and clamp invalid values")
+        print("PASS: \(count) checks — source tiers, web search parsing, page dates, topic persistence, original documents, forced retries and cache compatibility")
     }
 }

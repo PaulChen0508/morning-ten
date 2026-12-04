@@ -5,6 +5,10 @@ struct NewsCategory: Codable, Identifiable, Hashable, Sendable {
     var title: String
     var icon: String
     var keywords: [String]?
+    /// Default web-search phrases for a preset topic that has no user keywords.
+    var queries: [String]?
+    /// Also search the Federal Register for this topic.
+    var register: Bool?
 
     var searchTerms: [String] { (keywords ?? []).filter { !$0.isEmpty } }
     var isCustom: Bool { id.hasPrefix("custom-") }
@@ -17,6 +21,11 @@ struct NewsCategory: Codable, Identifiable, Hashable, Sendable {
     }
 
     func matches(_ article: Article) -> Bool {
+        // A web result belongs to the topic whose search found it.
+        if let foundBy = article.foundBy {
+            if foundBy == id { return true }
+            if searchTerms.isEmpty { return false }
+        }
         if searchTerms.isEmpty { return !isCustom && article.category == id }
         let text = article.title + " " + article.summary + " " + article.source
         return searchTerms.contains { term in
@@ -68,6 +77,13 @@ struct Article: Codable, Identifiable, Hashable, Sendable {
     var publishedAt: Date
     var verifiedAt: Date? = nil
     var evidenceTitle: String? = nil
+    /// SourceTier raw value. Articles saved by older versions came only from official sources, so nil counts as tier 1.
+    var tier: Int? = nil
+    /// The topic whose web search found this article.
+    var foundBy: String? = nil
+    /// The search result had no date, so the date must come from the page itself.
+    var dateFromPage: Bool? = nil
+    var sourceTier: SourceTier { SourceTier(rawValue: tier ?? 1) ?? .primary }
     var id: String { category + "|" + url }
 }
 
@@ -79,6 +95,7 @@ struct SourceStatus: Codable, Identifiable, Sendable {
     var official: Bool
     var checkedAt: Date
     var error: String? = nil
+    var tier: Int? = nil
     var id: String { category + "|" + name }
 }
 
@@ -101,11 +118,17 @@ struct Preferences: Codable, Equatable {
     var minute = 0
     var timeZone = TimeZone.current.identifier
     var enabledCategories: [String] = []
+    /// Show sources up to this tier (1 = primary only … 4 = everything).
+    var maxTier = 2
+    var webSearch = true
+    /// User overrides such as "thepienews.com = 2", one per line.
+    var sourceOverrides = ""
+    var tierLimit: SourceTier { SourceTier(rawValue: maxTier) ?? .authoritative }
 
     init() {}
 
     private enum CodingKeys: String, CodingKey {
-        case days, chinese, language, translateArticles, protectedTerms, officialOnly, fontScale, morningEnabled, hour, minute, timeZone, enabledCategories
+        case days, chinese, language, translateArticles, protectedTerms, officialOnly, fontScale, morningEnabled, hour, minute, timeZone, enabledCategories, maxTier, webSearch, sourceOverrides
     }
 
     init(from decoder: Decoder) throws {
@@ -126,6 +149,9 @@ struct Preferences: Codable, Equatable {
         timeZone = TimeZone(identifier: zone)?.identifier ?? TimeZone.current.identifier
         var seen: Set<String> = []
         enabledCategories = (try c.decodeIfPresent([String].self, forKey: .enabledCategories) ?? []).filter { seen.insert($0).inserted }
+        maxTier = min(4, max(1, try c.decodeIfPresent(Int.self, forKey: .maxTier) ?? 2))
+        webSearch = try c.decodeIfPresent(Bool.self, forKey: .webSearch) ?? true
+        sourceOverrides = String((try c.decodeIfPresent(String.self, forKey: .sourceOverrides) ?? "").prefix(8000))
     }
 
     func encode(to encoder: Encoder) throws {
@@ -141,6 +167,9 @@ struct Preferences: Codable, Equatable {
         try c.encode(minute, forKey: .minute)
         try c.encode(timeZone, forKey: .timeZone)
         try c.encode(enabledCategories, forKey: .enabledCategories)
+        try c.encode(maxTier, forKey: .maxTier)
+        try c.encode(webSearch, forKey: .webSearch)
+        try c.encode(sourceOverrides, forKey: .sourceOverrides)
     }
 }
 
@@ -161,9 +190,13 @@ struct TopicStorage {
 }
 
 enum ResearchPolicy {
+    /// Search engines and aggregator redirects are never the article itself. Source quality is handled by SourceTier.
+    static let searchHosts = ["bing.com", "duckduckgo.com", "gdeltproject.org", "news.google.com", "search.yahoo.com"]
+    static let searchExactHosts = ["google.com", "www.google.com"]
+
     static func permits(_ article: Article) -> Bool {
-        guard article.official, let url = SafeURL.article(article.url), let host = url.host else { return false }
-        return !["wikipedia.org", "reddit.com", "quora.com", "news.google.com"].contains { host == $0 || host.hasSuffix("." + $0) }
+        guard let url = SafeURL.article(article.url), let host = url.host?.lowercased() else { return false }
+        return !searchExactHosts.contains(host) && !searchHosts.contains { host == $0 || host.hasSuffix("." + $0) }
             && isSpecific(url)
     }
 
@@ -238,8 +271,19 @@ enum ArticleSelection {
         }
     }
 
+    /// Syndicated copies of one story share a headline; keep only the most authoritative copy.
+    static func headlineKey(_ title: String) -> String {
+        String(title.lowercased().unicodeScalars.filter { CharacterSet.alphanumerics.contains($0) }.map { Character($0) }.prefix(90))
+    }
+
+    /// Newest first by day; within the same day, more authoritative sources come first.
     static func daily(_ articles: [Article], limit: Int = 10) -> [Article] {
-        let ordered = articles.sorted { $0.publishedAt > $1.publishedAt }
+        func day(_ article: Article) -> Int { Int(floor(article.publishedAt.timeIntervalSince1970 / 86400)) }
+        let ordered = articles.sorted {
+            if day($0) != day($1) { return day($0) > day($1) }
+            if ($0.tier ?? 1) != ($1.tier ?? 1) { return ($0.tier ?? 1) < ($1.tier ?? 1) }
+            return $0.publishedAt > $1.publishedAt
+        }
         var chosen: [Article] = []
         var categories: Set<String> = []
         var links: Set<String> = []

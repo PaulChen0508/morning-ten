@@ -10,12 +10,12 @@ struct InterfaceChecks {
             guard condition() else { throw TestFailure.failed(message) }
             count += 1
         }
-        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("MorningTen-interface-" + UUID().uuidString)
-        let suiteName = "MorningTen.tests." + UUID().uuidString
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("DailyNewsBugle-interface-" + UUID().uuidString)
+        let suiteName = "DailyNewsBugle.tests." + UUID().uuidString
         let defaults = UserDefaults(suiteName: suiteName)!
         defer { defaults.removePersistentDomain(forName: suiteName); try? FileManager.default.removeItem(at: directory) }
         let catalog = try Catalog.load(from: URL(fileURLWithPath: CommandLine.arguments[1]))
-        let store = NewsStore(catalog: catalog, storage: CacheStorage(directory: directory), defaults: defaults)
+        let store = NewsStore(catalog: catalog, storage: CacheStorage(directory: directory), defaults: defaults, legacyDefaults: nil)
         store.preferences.language = .chinese
         var story = Article(title: "NVIDIA announces new GPU chips", url: "https://example.com/gpu-release", official: true, category: "ai", source: "NVIDIA", summary: "New chips accelerate scientific research.", publishedAt: Date(), verifiedAt: Date())
         store.articles = [story]
@@ -99,6 +99,16 @@ struct InterfaceChecks {
                 window.contentView = nil
             }
         }
+        store.preferences.translateArticles = true
+        store.preferences.maxTier = 2
+        let tiered = (1...4).map { level in
+            Article(title: "Tier \(level) story about practical training", url: "https://example.com/tier-\(level)", official: level == 1, category: "ai", source: "Source \(level)", summary: "", publishedAt: Date(), verifiedAt: Date(), tier: level)
+        }
+        store.articles = tiered
+        store.selection = "ai"
+        try expect(Set(store.filtered.compactMap { $0.tier }) == Set([1, 2]), "The chosen source range hides lower tiers")
+        store.preferences.maxTier = 4
+        try expect(store.filtered.count == 4, "Widening the range shows every tier")
         print("PASS: \(count) integration checks — language switching, protected terms, translated search and cache invalidation")
     }
 }

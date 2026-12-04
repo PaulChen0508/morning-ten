@@ -10,7 +10,7 @@ final class RSSParser: NSObject, XMLParserDelegate {
     private var entries = 0
     private var articles: [Article] = []
     private let iso = ISO8601DateFormatter()
-    private let dates: [DateFormatter] = ["EEE, dd MMM yyyy HH:mm:ss Z", "EEE, d MMM yyyy HH:mm:ss Z", "EEE, dd MMM yyyy HH:mm Z", "yyyy-MM-dd'T'HH:mm:ssZ", "yyyy-MM-dd"].map { format in
+    private let dates: [DateFormatter] = ["EEE, dd MMM yyyy HH:mm:ss Z", "EEE, d MMM yyyy HH:mm:ss Z", "EEE, dd MMM yyyy HH:mm:ss zzz", "EEE, d MMM yyyy HH:mm:ss zzz", "EEE, dd MMM yyyy HH:mm Z", "yyyy-MM-dd'T'HH:mm:ssZ", "yyyy-MM-dd"].map { format in
         let f = DateFormatter()
         f.locale = Locale(identifier: "en_US_POSIX")
         f.timeZone = TimeZone(secondsFromGMT: 0)
@@ -89,6 +89,7 @@ struct FeedResult: Sendable {
 
 struct NewsHTTP: Sendable {
     let session: URLSession
+    static let userAgent = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15 DailyNewsBugle/2.0"
 
     init(session: URLSession? = nil) {
         if let session { self.session = session; return }
@@ -99,7 +100,7 @@ struct NewsHTTP: Sendable {
         config.urlCredentialStorage = nil
         config.httpShouldSetCookies = false
         config.httpCookieAcceptPolicy = .never
-        config.httpAdditionalHeaders = ["User-Agent": "MorningTen/1.4 (personal RSS reader)"]
+        config.httpAdditionalHeaders = ["User-Agent": NewsHTTP.userAgent, "Accept-Language": "en-US,en;q=0.9,zh-CN;q=0.8"]
         self.session = URLSession(configuration: config)
     }
 
@@ -126,6 +127,16 @@ struct NewsHTTP: Sendable {
             }
         }
         throw NewsError.badResponse
+    }
+
+    /// A search-results web page. Challenge pages simply yield no results; they are never worked around.
+    func page(_ url: URL) async throws -> Data {
+        var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 8)
+        request.setValue("text/html,application/xhtml+xml;q=0.9", forHTTPHeaderField: "Accept")
+        let (data, response) = try await session.data(for: request)
+        guard let http = response as? HTTPURLResponse, http.statusCode == 200, !data.isEmpty else { throw NewsError.badResponse }
+        guard data.count <= 4_000_000 else { throw NewsError.tooLarge }
+        return data
     }
 
     struct Document { let data: Data; let url: URL; let mime: String }
@@ -169,7 +180,13 @@ struct FeedLoader: Sendable {
                 let recent = Array(ArticleSelection.recent(articles, days: days, now: now).filter { article in
                     guard let url = SafeURL.article(article.url) else { return false }
                     return ResearchPolicy.permits(article) && source.owns(url)
-                }.prefix(30))
+                }.prefix(30)).map { (article: Article) -> Article in
+                    // Catalog feeds are official publishers. Keyword searches of them belong to the topic that searched.
+                    var value = article
+                    value.tier = SourceTier.primary.rawValue
+                    if source.id.hasPrefix("search-") { value.foundBy = source.category }
+                    return value
+                }
                 let status = SourceStatus(name: source.name, category: source.category, count: recent.count, url: address, official: source.official, checkedAt: now)
                 return FeedResult(status: status, articles: recent)
             } catch { continue }
