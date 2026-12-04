@@ -187,7 +187,7 @@ struct DashboardView: View {
                 navigationRow(t("设置", "Settings"), id: "settings", icon: "gearshape")
             }.padding(.horizontal, 11)
             HStack {
-                Label("2.0.0", systemImage: "newspaper").font(.system(size: 10, weight: .medium)).foregroundStyle(.tertiary)
+                Label("2.0.1", systemImage: "newspaper").font(.system(size: 10, weight: .medium)).foregroundStyle(.tertiary)
                 Spacer()
                 Button { store.topicError = ""; topicDraft = TopicDraft(topic: nil) } label: { Image(systemName: "plus.circle") }
                     .buttonStyle(.plain).foregroundStyle(.secondary).help(t("添加主题", "Add Topic"))
