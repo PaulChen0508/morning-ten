@@ -22,8 +22,11 @@ enum DocumentEvidence {
             body = (0..<min(pdf.pageCount, 3)).compactMap { pdf.page(at: $0)?.string }.joined(separator: " ")
             title = String(body.prefix(900))
         } else {
-            guard mime.contains("html"), let page = String(data: data, encoding: .utf8) ?? String(data: data, encoding: .isoLatin1),
-                  page.lowercased().contains("<html") || page.lowercased().contains("<article") else { return nil }
+            guard mime.contains("html"), let full = String(data: data, encoding: .utf8) ?? String(data: data, encoding: .isoLatin1) else { return nil }
+            // Very large pages are mostly scripts; the article text and metadata sit in the first part.
+            let page = full.count > 1_500_000 ? String(full.prefix(1_500_000)) : full
+            let lowered = String(page.prefix(400_000)).lowercased()
+            guard lowered.contains("<html") || lowered.contains("<article") else { return nil }
             html = page
             func element(_ tag: String) -> String? {
                 guard let range = page.range(of: "(?is)<" + tag + "\\b[^>]*>(.*?)</" + tag + ">", options: .regularExpression) else { return nil }
@@ -62,8 +65,9 @@ enum DocumentEvidence {
                                          "sailthru.date", "dc.date.issued", "DC.date.issued", "dc.date", "DC.date", "citation_publication_date", "citation_date", "date"]) {
             candidates.append(value)
         }
-        if let value = WebSearch.firstMatch(html, "(?is)\"datePublished\"\\s*:\\s*\"([^\"]+)\"")?.last { candidates.append(value) }
-        if let value = WebSearch.firstMatch(html, "(?is)<time\\b[^>]*\\bdatetime\\s*=\\s*[\"']([^\"']+)[\"']")?.last { candidates.append(value) }
+        let scope = html.count > 1_500_000 ? String(html.prefix(1_500_000)) : html
+        if let value = WebSearch.firstMatch(scope, "(?i)\"datePublished\"\\s*:\\s*\"([^\"]{6,40})\"")?.last { candidates.append(value) }
+        if let value = WebSearch.firstMatch(scope, "(?i)<time\\b[^>]{0,500}\\bdatetime\\s*=\\s*[\"']([^\"']{6,40})[\"']")?.last { candidates.append(value) }
         for text in candidates {
             if let date = parseDate(text), date <= now.addingTimeInterval(86400), date > Date(timeIntervalSince1970: 946_684_800) { return date }
         }
@@ -88,19 +92,39 @@ enum DocumentEvidence {
         return nil
     }
 
+    /// The <head> part of a page, where metadata lives. Searching only this part keeps big pages fast.
+    static func headSection(_ html: String) -> String {
+        let limit = String(html.prefix(600_000))
+        if let range = limit.range(of: "</head>", options: .caseInsensitive) { return String(limit[..<range.upperBound]) }
+        return String(limit.prefix(300_000))
+    }
+
     /// The content of the first <meta> tag whose name, property or itemprop equals one of the keys.
     static func meta(_ html: String, keys: [String]) -> String? {
-        for key in keys {
-            let name = NSRegularExpression.escapedPattern(for: key)
-            let patterns = [
-                "(?is)<meta\\b[^>]*\\b(?:property|name|itemprop)\\s*=\\s*[\"']" + name + "[\"'][^>]*\\bcontent\\s*=\\s*([\"'])(.*?)\\1",
-                "(?is)<meta\\b[^>]*\\bcontent\\s*=\\s*([\"'])(.*?)\\1[^>]*\\b(?:property|name|itemprop)\\s*=\\s*[\"']" + name + "[\"']"
-            ]
-            for pattern in patterns {
-                if let groups = WebSearch.firstMatch(html, pattern), groups.count >= 3 {
-                    let value = NewsText.clean(groups[2])
-                    if !value.isEmpty { return value }
-                }
+        let head = headSection(html)
+        guard let tagRegex = try? NSRegularExpression(pattern: "(?i)<meta\\b[^>]{0,2000}>"),
+              let attributeRegex = try? NSRegularExpression(pattern: "([A-Za-z_:.-]+)\\s*=\\s*(?:\"([^\"]*)\"|'([^']*)')") else { return nil }
+        let ns = head as NSString
+        var tags: [(names: Set<String>, content: String)] = []
+        for match in tagRegex.matches(in: head, range: NSRange(location: 0, length: ns.length)) {
+            let tag = ns.substring(with: match.range)
+            let tagNS = tag as NSString
+            var names: Set<String> = []
+            var content: String?
+            for attribute in attributeRegex.matches(in: tag, range: NSRange(location: 0, length: tagNS.length)) {
+                let name = tagNS.substring(with: attribute.range(at: 1)).lowercased()
+                let valueRange = attribute.range(at: 2).location != NSNotFound ? attribute.range(at: 2) : attribute.range(at: 3)
+                guard valueRange.location != NSNotFound else { continue }
+                let value = tagNS.substring(with: valueRange)
+                if ["property", "name", "itemprop"].contains(name) { names.insert(value.lowercased()) }
+                if name == "content" { content = value }
+            }
+            if let content, !names.isEmpty { tags.append((names, content)) }
+        }
+        for key in keys.map({ $0.lowercased() }) {
+            if let tag = tags.first(where: { $0.names.contains(key) }) {
+                let value = NewsText.clean(tag.content)
+                if !value.isEmpty { return value }
             }
         }
         return nil
@@ -132,11 +156,18 @@ actor LinkVerifier {
         var verified: Article?
         if let document = await http.document(url), let finalHost = document.url.host,
            SourceAuthority.domain(of: finalHost) == SourceAuthority.domain(of: host), ResearchPolicy.isSpecific(document.url),
-           let evidence = DocumentEvidence.inspect(document.data, mime: document.mime, expected: article.title) {
+           let evidence = await Self.analyze(document, expected: article.title) {
             verified = Self.accept(article, evidence: evidence, finalURL: document.url, terms: terms, overrides: overrides)
         }
         entries[key] = Entry(checkedAt: Date(), article: verified)
         return verified
+    }
+
+    /// Reading a page is CPU work; doing it off the actor lets several pages be checked at once.
+    static func analyze(_ document: NewsHTTP.Document, expected: String) async -> PageEvidence? {
+        let data = document.data
+        let mime = document.mime
+        return await Task.detached(priority: .utility) { DocumentEvidence.inspect(data, mime: mime, expected: expected) }.value
     }
 
     static func accept(_ article: Article, evidence: PageEvidence, finalURL: URL, terms: [String], overrides: [String: SourceTier]) -> Article? {

@@ -89,7 +89,7 @@ struct FeedResult: Sendable {
 
 struct NewsHTTP: Sendable {
     let session: URLSession
-    static let userAgent = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15 DailyNewsBugle/2.0"
+    static let userAgent = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15 DailyNewsBugle/2.0.1"
 
     init(session: URLSession? = nil) {
         if let session { self.session = session; return }

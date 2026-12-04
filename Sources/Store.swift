@@ -216,15 +216,15 @@ final class NewsStore: ObservableObject {
             .filter { ResearchPolicy.permits($0) && ($0.tier ?? 1) <= maxTier.rawValue && seen.insert($0.url).inserted }
             .filter { article in enabledTopics.contains { $0.matches(article) } }
             .sorted { (($0.tier ?? 1), -$0.publishedAt.timeIntervalSince1970) < (($1.tier ?? 1), -$1.publishedAt.timeIntervalSince1970) }
-        // Most authoritative first, at most 25 candidates per topic, so one busy topic cannot crowd out the rest.
+        // Most authoritative first, at most 15 candidates per topic, so one busy topic cannot crowd out the rest.
         var perTopic: [String: Int] = [:]
         let candidates = pool.filter { article in
             let group = article.foundBy ?? article.category
             perTopic[group, default: 0] += 1
-            return perTopic[group, default: 0] <= 25
+            return perTopic[group, default: 0] <= 15
         }
         let checker = verifier
-        let verified = await limitedMap(candidates, limit: 8) { article in
+        let verified = await limitedMap(candidates, limit: 12) { article in
             await checker.checked(article, terms: article.foundBy.flatMap { termsByTopic[$0] } ?? [], overrides: overrides, force: force)
         }.compactMap { $0 }
         // The page's own date and host can change the result, so check the window and range again.
