@@ -34,3 +34,4 @@ topics*.json
 __MACOSX/
 .DS_Store
 *private-backup*/
+build.log

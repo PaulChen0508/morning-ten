@@ -5,9 +5,9 @@ import Translation
 
 private struct TopicDraft: Identifiable { let id = UUID(); let topic: NewsCategory? }
 
-#if !MORNINGTEN_INTERFACE_CHECKS
+#if !DAILYBUGLE_INTERFACE_CHECKS
 @main
-struct MorningTenMain {
+struct DailyNewsBugleMain {
     @MainActor static func main() {
         let app = NSApplication.shared
         let delegate = AppDelegate()
@@ -32,8 +32,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
             alert.informativeText = AppLanguage.system.text("请重新安装完整的应用。本地偏好仍保留。", "Reinstall the complete application. Your local preferences are preserved.")
             alert.runModal(); NSApp.terminate(nil); return
         }
-        let defaultDirectory = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0].appendingPathComponent("MorningTen", isDirectory: true)
-        let directory = ProcessInfo.processInfo.environment["MORNINGTEN_DATA_DIRECTORY"].map { URL(fileURLWithPath: $0, isDirectory: true) } ?? defaultDirectory
+        let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+        let defaultDirectory = support.appendingPathComponent("DailyNewsBugle", isDirectory: true)
+        // First launch after the rename: copy topics, cache and translations from Morning Ten.
+        let legacyDirectory = support.appendingPathComponent("MorningTen", isDirectory: true)
+        if !FileManager.default.fileExists(atPath: defaultDirectory.path), FileManager.default.fileExists(atPath: legacyDirectory.path) {
+            try? FileManager.default.copyItem(at: legacyDirectory, to: defaultDirectory)
+        }
+        let environment = ProcessInfo.processInfo.environment
+        let directory = (environment["DAILYBUGLE_DATA_DIRECTORY"] ?? environment["MORNINGTEN_DATA_DIRECTORY"]).map { URL(fileURLWithPath: $0, isDirectory: true) } ?? defaultDirectory
         let model = NewsStore(catalog: catalog, storage: CacheStorage(directory: directory))
         store = model
         let main = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1220, height: 850), styleMask: [.titled, .closable, .miniaturizable, .resizable], backing: .buffered, defer: false)
@@ -43,11 +50,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
         main.titleVisibility = .hidden
         main.backgroundColor = .windowBackgroundColor
         main.contentViewController = NSHostingController(rootView: DashboardView(store: model))
-        main.setFrameAutosaveName("MorningTenDashboard")
-        if !main.setFrameUsingName("MorningTenDashboard") { main.center() }
+        main.setFrameAutosaveName("DailyNewsBugleDashboard")
+        if !main.setFrameUsingName("DailyNewsBugleDashboard") { main.center() }
         window = main
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
-        statusItem?.button?.image = NSImage(systemSymbolName: "sun.horizon", accessibilityDescription: "Morning Ten")
+        statusItem?.button?.image = NSImage(systemSymbolName: "newspaper", accessibilityDescription: "Daily News Bugle")
         rebuildMenus()
         languageObserver = NotificationCenter.default.addObserver(forName: .morningTenLanguageChanged, object: nil, queue: .main) { [weak self] _ in
             Task { @MainActor in self?.rebuildMenus() }
@@ -59,14 +66,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
 
     private func rebuildMenus() {
         guard let store else { return }
-        let name = store.text("晨间十条", "Morning Ten")
+        let name = "Daily News Bugle"
         window?.title = name
         let statusMenu = NSMenu()
-        for (title, selector, key) in [(store.text("打开晨间十条", "Open Morning Ten"), #selector(showDashboard), ""), (store.text("刷新新闻", "Refresh News"), #selector(refreshNews), "r"), (store.text("设置…", "Settings…"), #selector(showPreferences), ",")] {
+        for (title, selector, key) in [(store.text("打开 Daily News Bugle", "Open Daily News Bugle"), #selector(showDashboard), ""), (store.text("刷新新闻", "Refresh News"), #selector(refreshNews), "r"), (store.text("设置…", "Settings…"), #selector(showPreferences), ",")] {
             let item = statusMenu.addItem(withTitle: title, action: selector, keyEquivalent: key); item.target = self
         }
         statusMenu.addItem(.separator())
-        statusMenu.addItem(withTitle: store.text("退出晨间十条", "Quit Morning Ten"), action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+        statusMenu.addItem(withTitle: store.text("退出 Daily News Bugle", "Quit Daily News Bugle"), action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
         statusItem?.menu = statusMenu
         let main = NSMenu()
         let appItem = NSMenuItem(); main.addItem(appItem)
@@ -156,11 +163,11 @@ struct DashboardView: View {
     var sidebar: some View {
         VStack(spacing: 0) {
             HStack(spacing: 11) {
-                Image(systemName: "sun.horizon.fill").font(.system(size: 24, weight: .medium)).foregroundStyle(.orange)
-                    .frame(width: 44, height: 44).background(.orange.opacity(0.1), in: RoundedRectangle(cornerRadius: 13))
+                Image(systemName: "newspaper.fill").font(.system(size: 22, weight: .medium)).foregroundStyle(.red)
+                    .frame(width: 44, height: 44).background(.red.opacity(0.1), in: RoundedRectangle(cornerRadius: 13))
                 VStack(alignment: .leading, spacing: 3) {
-                    Text(t("晨间十条", "Morning Ten")).font(.system(size: 18, weight: .bold))
-                    Text(t("每天，多一点视野", "A little more perspective")).font(.system(size: 10)).foregroundStyle(.secondary)
+                    Text("Daily News Bugle").font(.system(size: 16, weight: .bold)).lineLimit(1).minimumScaleFactor(0.8)
+                    Text(t("全网搜索，按来源分档", "The web, ranked by source")).font(.system(size: 10)).foregroundStyle(.secondary)
                 }
                 Spacer(minLength: 0)
             }.padding(.horizontal, 18).padding(.top, 24).padding(.bottom, 20)
@@ -180,7 +187,7 @@ struct DashboardView: View {
                 navigationRow(t("设置", "Settings"), id: "settings", icon: "gearshape")
             }.padding(.horizontal, 11)
             HStack {
-                Label("1.4.0", systemImage: "sun.max").font(.system(size: 10, weight: .medium)).foregroundStyle(.tertiary)
+                Label("2.0.0", systemImage: "newspaper").font(.system(size: 10, weight: .medium)).foregroundStyle(.tertiary)
                 Spacer()
                 Button { store.topicError = ""; topicDraft = TopicDraft(topic: nil) } label: { Image(systemName: "plus.circle") }
                     .buttonStyle(.plain).foregroundStyle(.secondary).help(t("添加主题", "Add Topic"))
@@ -235,16 +242,17 @@ struct DashboardView: View {
                             .font(.system(size: 12, weight: .medium)).foregroundStyle(.secondary)
                         Text(store.selection == "daily" ? t("世界，正在发生。", "A fresh perspective.") : store.selectedTitle)
                             .font(.system(size: 34, weight: .bold)).tracking(-0.9).fixedSize(horizontal: false, vertical: true)
-                        Text(t("从可信的原始发布开始，读懂你关心的事。", "Start with the original. Stay close to what matters."))
+                        Text(t("全网搜索，按来源权威分档，读懂你关心的事。", "Searched across the web and ranked by how authoritative each source is."))
                             .font(.system(size: 13)).foregroundStyle(.secondary)
                     }
                     Spacer(minLength: 20)
-                    Image(systemName: "sun.max.fill").symbolRenderingMode(.hierarchical).foregroundStyle(.orange)
-                        .font(.system(size: 38, weight: .light)).frame(width: 66, height: 66).background(.orange.opacity(0.08), in: RoundedRectangle(cornerRadius: 20))
+                    Image(systemName: "newspaper.fill").symbolRenderingMode(.hierarchical).foregroundStyle(.red)
+                        .font(.system(size: 34, weight: .light)).frame(width: 66, height: 66).background(.red.opacity(0.08), in: RoundedRectangle(cornerRadius: 20))
                 }.padding(.top, 6)
                 HStack(spacing: 18) {
                     Label(t("\(store.visible.count) 条精选", "\(store.visible.count) stories"), systemImage: "newspaper")
                     Label(t("最近 \(store.preferences.days) 天", "Past \(store.preferences.days) days"), systemImage: "calendar")
+                    Label(store.preferences.tierLimit.rangeName(store.language), systemImage: "line.3.horizontal.decrease.circle")
                     Spacer(minLength: 0)
                     Label(t("原文已核验", "Originals checked"), systemImage: "checkmark.shield.fill").foregroundStyle(.green)
                 }.font(.system(size: 11, weight: .medium)).foregroundStyle(.secondary)
@@ -294,7 +302,7 @@ struct DashboardView: View {
                 .font(.system(size: 38, weight: .ultraLight)).foregroundStyle(.secondary)
             Text(store.refreshing ? t("正在核验原文", "Checking original sources") : (store.search.isEmpty ? t("这里还没有可阅读的新闻", "No stories here yet") : t("没有匹配的新闻", "No matching stories")))
                 .font(.system(size: 18, weight: .semibold))
-            Text(store.search.isEmpty ? t("可以调整主题或时间范围。没有合规来源时，我们会保持空白。", "Try another topic or a wider date range. Stories appear only after their original source passes verification.") : t("换个关键词，或清除搜索再试。", "Try another keyword or clear your search."))
+            Text(store.search.isEmpty ? t("可以放宽来源范围、时间范围，或调整主题。原文无法读取或核对时，我们会保持空白。", "Try a wider source range or date range, or another topic. Stories appear only after the original page passes verification.") : t("换个关键词，或清除搜索再试。", "Try another keyword or clear your search."))
                 .font(.system(size: 12)).foregroundStyle(.secondary).multilineTextAlignment(.center).frame(maxWidth: 420)
             if !store.search.isEmpty { Button(t("清除搜索", "Clear Search")) { store.search = "" } }
             else if !store.refreshing { Button(t("管理主题", "Manage Topics")) { store.selection = "settings" } }
@@ -319,7 +327,7 @@ struct DashboardView: View {
             }
             Divider().opacity(0.5)
             HStack(spacing: 6) {
-                Image(systemName: "checkmark.seal.fill").foregroundStyle(.green)
+                TierBadge(tier: article.sourceTier, language: store.language)
                 Button { openArticle(article) } label: { Text(article.source).lineLimit(1) }.buttonStyle(.plain)
                 if article.source.lowercased().contains("arxiv") { Text(t("· 预印本", "· Preprint")).foregroundStyle(.secondary) }
                 Spacer(minLength: 8)
@@ -359,6 +367,31 @@ struct DashboardView: View {
                         if value.count > 8000 { store.preferences.protectedTerms = String(value.prefix(8000)) }
                     }
             } header: { Text(t("术语保护", "Protected Terms")) }
+            Section {
+                Picker(t("显示哪些来源", "Show Sources From"), selection: $store.preferences.maxTier) {
+                    ForEach(SourceTier.allCases) { Text($0.rangeName(store.language)).tag($0.rawValue) }
+                }
+                Toggle(t("全网搜索新闻（Bing 新闻、DuckDuckGo、GDELT）", "Search the Web for News (Bing News, DuckDuckGo, GDELT)"), isOn: $store.preferences.webSearch)
+                ForEach(SourceTier.allCases) { tier in
+                    HStack(alignment: .top, spacing: 10) {
+                        TierBadge(tier: tier, language: store.language).frame(width: 128, alignment: .leading)
+                        Text(tier.detail(store.language)).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+                Text(t("自定义分档：每行一个网站和档位，例如 thepienews.com = 2。你的设置优先于内置规则。", "Custom tiers: one site and tier per line, such as thepienews.com = 2. Your settings override the built-in rules."))
+                    .font(.caption).foregroundStyle(.secondary)
+                TextEditor(text: $store.preferences.sourceOverrides).font(.system(size: 12, design: .monospaced)).frame(height: 70).padding(6)
+                    .background(Color(nsColor: .textBackgroundColor), in: RoundedRectangle(cornerRadius: 9))
+                    .accessibilityLabel(t("自定义来源分档", "Custom Source Tiers"))
+                    .onChange(of: store.preferences.sourceOverrides) { _, value in
+                        if value.count > 8000 { store.preferences.sourceOverrides = String(value.prefix(8000)) }
+                    }
+                HStack {
+                    Spacer()
+                    Button(t("保存分档并重新搜索", "Save Tiers and Search Again")) { Task { await store.refresh(force: true) } }
+                        .disabled(store.refreshing || !store.checkingArticles.isEmpty)
+                }
+            } header: { Label(t("来源范围", "Source Range"), systemImage: "line.3.horizontal.decrease.circle") }
             Section {
                 Picker(t("新闻范围", "Date Range"), selection: $store.preferences.days) {
                     ForEach([1, 3, 7, 14, 30], id: \.self) { Text(t("最近 \($0) 天", "Past \($0) days")).tag($0) }
@@ -405,9 +438,9 @@ struct DashboardView: View {
             } header: { Label(t("关注主题", "Your Topics"), systemImage: "square.stack") }
             Section {
                 Label("Research", systemImage: "checkmark.shield.fill").foregroundStyle(.green)
-                Text(t("只显示能读取并核对标题的原始发布。公司表述保留归属；预印本未经同行评审。没有合规来源时不凑数。", "Only readable, matching original publications appear. Company claims remain attributed; preprints are not peer reviewed. We never fill gaps with unverifiable sources."))
+                Text(t("先全网搜索关键词，再按发布网站鉴定来源档位，只保留你选择的范围。每条新闻都会打开原文核对标题、主题词和发布日期，读不到或对不上的不显示。公司表述保留归属；预印本未经同行评审。", "Stories are found by searching the web, rated by the site that publishes them, and kept only within your chosen range. Each original is opened to confirm its headline, topic, and date; anything unreadable or mismatched is left out. Company claims remain attributed; preprints are not peer reviewed."))
                     .font(.caption).foregroundStyle(.secondary)
-                Text(t("偏好、主题和翻译缓存在本机保存，无需 API 密钥。", "Preferences, topics, and translations are stored locally. No API key is required.")).font(.caption).foregroundStyle(.secondary)
+                Text(t("偏好、主题和翻译缓存在本机保存，无需 API 密钥。搜索词会发送给所用的搜索服务。", "Preferences, topics, and translations are stored locally. No API key is required. Search terms are sent to the search services used.")).font(.caption).foregroundStyle(.secondary)
                 if !store.notice.isEmpty { Text(store.notice).font(.caption).foregroundStyle(.secondary) }
             } header: { Text(t("来源与隐私", "Sources & Privacy")) }
         }.formStyle(.grouped).scrollContentBackground(.hidden)
@@ -417,7 +450,7 @@ struct DashboardView: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 22) {
                 Text(t("每条新闻，都有来处。", "Every story starts somewhere.")).font(.system(size: 30, weight: .bold)).tracking(-0.7)
-                Text(t("这里只列出通过本轮核验的原始发布者。新闻中的来源名称直接连接对应原文。", "These publishers have originals that passed verification. Source names on each story open the specific original article."))
+                Text(t("这里列出本轮通过核验的发布者，按来源档位排列。新闻中的来源名称直接连接对应原文。", "These publishers had articles that passed verification, ordered by source tier. Source names on each story open the specific article."))
                     .font(.system(size: 13)).foregroundStyle(.secondary)
                 Button { Task { await store.refresh(force: true) } } label: { Label(t("重新连接并核验全部来源", "Reconnect and Verify All Sources"), systemImage: "arrow.clockwise") }
                     .buttonStyle(.borderedProminent).disabled(store.refreshing || !store.checkingArticles.isEmpty)
@@ -426,9 +459,13 @@ struct DashboardView: View {
                 LazyVStack(spacing: 10) {
                     ForEach(store.sources) { source in
                         HStack(spacing: 14) {
-                            Image(systemName: "checkmark.shield.fill").font(.system(size: 22)).foregroundStyle(.green).frame(width: 45, height: 45).background(.green.opacity(0.08), in: RoundedRectangle(cornerRadius: 12))
+                            let tier = SourceTier(rawValue: source.tier ?? 1) ?? .primary
+                            Image(systemName: "checkmark.shield.fill").font(.system(size: 22)).foregroundStyle(tier.color).frame(width: 45, height: 45).background(tier.color.opacity(0.08), in: RoundedRectangle(cornerRadius: 12))
                             VStack(alignment: .leading, spacing: 5) {
-                                Text(source.name).font(.system(size: 14, weight: .semibold))
+                                HStack(spacing: 8) {
+                                    Text(source.name).font(.system(size: 14, weight: .semibold))
+                                    TierBadge(tier: tier, language: store.language)
+                                }
                                 Text(URL(string: source.url)?.host ?? source.name).font(.system(size: 11)).foregroundStyle(.secondary)
                             }
                             Spacer()
@@ -487,6 +524,7 @@ struct ArticleReader: View {
         VStack(spacing: 0) {
             HStack {
                 Label(article.source, systemImage: "checkmark.seal.fill").foregroundStyle(.secondary)
+                TierBadge(tier: article.sourceTier, language: store.language)
                 Spacer()
                 Toggle(t("显示原文", "Show Original"), isOn: $showOriginal).toggleStyle(.switch).controlSize(.small)
                 Button(t("完成", "Done")) { dismiss() }.keyboardShortcut(.cancelAction)
@@ -500,7 +538,7 @@ struct ArticleReader: View {
                     Divider()
                     if article.source.lowercased().contains("arxiv") { Label(t("预印本，未经同行评审", "Preprint · Not peer reviewed"), systemImage: "info.circle").font(.caption).foregroundStyle(.secondary) }
                     Text(article.url).font(.system(size: 11)).foregroundStyle(.secondary).textSelection(.enabled)
-                    Text(t("摘要来自发布者。打开原文查看完整内容。", "This summary comes from the publisher. Open the original for the complete article.")).font(.caption).foregroundStyle(.secondary)
+                    Text(t("摘要来自发布者或搜索结果。打开原文查看完整内容。", "This summary comes from the publisher or the search result. Open the original for the complete article.")).font(.caption).foregroundStyle(.secondary)
                 }.padding(30).frame(maxWidth: .infinity, alignment: .leading)
             }
             Divider()
@@ -518,5 +556,26 @@ struct ArticleReader: View {
             .onChange(of: store.refreshing) { _, refreshing in
                 if !refreshing, !store.articles.contains(where: { $0.url == article.url }) { dismiss() }
             }
+    }
+}
+
+extension SourceTier {
+    var color: Color {
+        switch self {
+        case .primary: return Color.green
+        case .authoritative: return Color.blue
+        case .general: return Color.orange
+        case .other: return Color.gray
+        }
+    }
+}
+
+struct TierBadge: View {
+    let tier: SourceTier
+    let language: AppLanguage
+    var body: some View {
+        Text(tier.name(language)).font(.system(size: 10, weight: .semibold)).foregroundStyle(tier.color)
+            .padding(.horizontal, 8).padding(.vertical, 4).background(tier.color.opacity(0.1), in: Capsule()).fixedSize()
+            .help(tier.detail(language))
     }
 }

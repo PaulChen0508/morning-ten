@@ -1,24 +1,46 @@
-name: Build Morning Ten
+name: Build Daily News Bugle
 on:
   push:
     branches: [main, improve/news-sources]
   pull_request:
   workflow_dispatch:
+    inputs:
+      publish:
+        description: "Commit the built app to releases/ and publish a GitHub release"
+        type: boolean
+        default: false
 permissions:
   contents: read
 jobs:
   macos:
     runs-on: macos-15
-    timeout-minutes: 15
+    timeout-minutes: 25
+    permissions:
+      contents: write
     steps:
       - uses: actions/checkout@v6
       - name: Build, test and sign app
         run: bash build.sh
       - uses: actions/upload-artifact@v4
         with:
-          name: MorningTen-1.4.0-macOS
+          name: DailyNewsBugle-2.0.0-macOS
           path: |
-            dist/晨间十条.app.zip
+            dist/Daily News Bugle.app.zip
             dist/SHA256SUMS
           if-no-files-found: error
           retention-days: 30
+      - name: Publish release
+        if: github.event_name == 'workflow_dispatch' && inputs.publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version=$(/usr/libexec/PlistBuddy -c "Print CFBundleShortVersionString" Resources/Info.plist)
+          asset="releases/DailyNewsBugle-${version}-macOS.zip"
+          cp "dist/Daily News Bugle.app.zip" "$asset"
+          (cd releases && shasum -a 256 *.zip > SHA256SUMS)
+          git config user.name "github-actions[bot]"
+          git config user.email "41898+github-actions[bot]@users.noreply.github.com"
+          git add releases
+          git commit -m "Add Daily News Bugle ${version} build"
+          git push origin "HEAD:${GITHUB_REF_NAME}"
+          gh release create "v${version}" "$asset" --target "$(git rev-parse HEAD)" --title "Daily News Bugle ${version}" --notes "Universal macOS app (Apple Silicon and Intel), ad-hoc signed. Unzip and open Daily News Bugle.app; macOS 15 or later."
